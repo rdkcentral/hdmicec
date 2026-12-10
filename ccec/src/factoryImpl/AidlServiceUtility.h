@@ -17,9 +17,32 @@
  * limitations under the License.
 */
 
-#ifndef SERVICEMANAGER_CHECK_H
-#define SERVICEMANAGER_CHECK_H
+#pragma once
 
-bool isServiceManagerAvailable();
+#include <string>
+#include <unordered_map>
+#include <utils/String16.h>
 
-#endif // SERVICEMANAGER_CHECK_H
+class AidlServiceUtility {
+public:
+    static AidlServiceUtility& getInstance();
+
+private:
+    AidlServiceUtility() = default;
+    AidlServiceUtility(const AidlServiceUtility&) = delete;
+    AidlServiceUtility& operator=(const AidlServiceUtility&) = delete;
+
+public:
+    bool isAidlServiceAvailable(const android::String16 &expectedServiceName);
+
+private:
+    enum class BackendType {
+        UNKNOWN,
+        LEGACY,
+        AIDL
+    };
+
+    std::unordered_map<std::string, BackendType> mBackendType;
+    bool mServiceManagerAvailable = false;
+    bool isServiceRunning(const std::string& serviceName);
+};

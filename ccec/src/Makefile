@@ -33,7 +33,7 @@ OBJS:= CECFrame.o \
 	factoryImpl/HDMICecHalFactory.o \
 	factoryImpl/HDMICecRdkVHAL.o \
 	factoryImpl/HDMICecAidlHAL.o \
-	factoryImpl/ServiceManagerCheck.o \
+	factoryImpl/AidlServiceUtility.o \
 
 # Calculate AIDL include path relative to workspace
 AIDL_GEN_DIR := $(shell cd ../../.. && pwd)/aidl/rdk-halif-aidl/gen/hdmicec/current
