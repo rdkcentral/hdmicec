@@ -64,11 +64,11 @@ Applications interact with the CEC bus through Connection objects that represent
 
 Message handling uses a visitor pattern through the MessageProcessor class. Raw CEC frames are decoded into strongly-typed message objects by MessageDecoder, which then dispatches to appropriate process() methods. The MessageEncoder performs the inverse operation, converting message objects into byte-level frames for transmission. This separation allows applications to work with high-level message abstractions while the library handles protocol-level encoding details.
 
-The southbound interface to hardware is provided through the Driver abstraction. DriverImpl wraps the HDMI CEC HAL functions, managing handle allocation, callback registration, and error translation. The HAL provides the actual hardware access through vendor-specific implementations. All HAL interactions are synchronized through mutexes to ensure thread safety.
+The southbound interface to hardware is provided through the Driver abstraction. DriverImpl manages handles, callback registration, and error translation through an `IHDMICecHal` backend. `HDMICecHalFactory` selects the AIDL backend when `servicemanager.service` is active and Binder reports the `IHdmiCec` service is registered; otherwise it selects the legacy RDK-V C HAL. Selection occurs when DriverImpl is constructed, not when the driver is reopened. An AIDL open failure does not trigger a switch to the legacy HAL.
 
-The library does not implement direct inter-process communication mechanisms. Applications using this library typically integrate with IARM Bus for system-wide event distribution, but this integration happens at the application layer rather than within the library itself. The library focuses solely on CEC bus management and message transport.
+The library uses system D-Bus to check `servicemanager.service` and Binder IPC to communicate with the AIDL HDMI CEC service. Applications using this library typically integrate with IARM Bus for system-wide event distribution, but that integration happens at the application layer rather than within the library itself.
 
-Data persistence is not implemented within the library. Address discovery occurs at runtime during initialization, and no configuration state is stored. Applications are responsible for persisting any settings or preferences that need to survive across reboots.
+Data persistence is not implemented within the library. Address discovery occurs at runtime, and no configuration state is stored. Applications are responsible for persisting any settings or preferences that need to survive across reboots.
 
 ```mermaid
 graph TD
@@ -104,8 +104,8 @@ graph TD
     end
 
     subgraph HAL["HDMI CEC HAL"]
-        HALAPI[HAL Functions]
-        noteHAL["HdmiCecOpen, HdmiCecTx,<br/>HdmiCecSetRxCallback, etc."]
+        LEGACY[Legacy RDK-V C HAL]
+        AIDL[AIDL HDMI CEC Service]
     end
 
     subgraph SOC["Vendor Implementation"]
@@ -125,13 +125,15 @@ graph TD
     BUS -->|Uses| MUTEX
     WRITER -->|Uses| QUEUE
     DRVR -->|Implemented by| IMPL
-    IMPL -->|Calls| HALAPI
-    HALAPI -->|Invokes| SOCDRV
+    IMPL -->|Legacy backend| LEGACY
+    IMPL -->|AIDL backend via Binder| AIDL
+    LEGACY -->|Invokes| SOCDRV
+    AIDL -->|Invokes| SOCDRV
 ```
 
 ### Prerequisites & Dependencies
 
-The HDMI CEC library is designed as a standalone middleware library with minimal external dependencies. It requires a vendor-specific HAL implementation to interface with hardware. The build system checks for `glib-2.0` via pkg-config, but the library does not currently call GLib APIs directly. The library does not directly depend on IARM, Device Settings, or Thunder framework components - these are used by applications that consume the library, not by the library itself. Build-time dependencies are limited to essential libraries that are actually invoked in the library source code.
+The HDMI CEC library is designed as a standalone middleware library with minimal external dependencies. It requires a vendor-specific HAL implementation to interface with hardware. The build system checks for `glib-2.0` via pkg-config, but the library does not currently call GLib APIs directly. The library uses the systemd sd-bus API for service detection and Device Settings for physical address lookup on the AIDL path. It does not directly depend on IARM or Thunder framework components.
 
 #### Threading Model
 
@@ -158,16 +160,17 @@ The HDMI CEC component implements a multi-threaded architecture with explicit se
 - **WPEFramework Version**: Not a Thunder plugin. Used as a library by Thunder plugins. Compatible with Thunder R4 and later.
 
 - **Build Dependencies**: 
-  - virtual/vendor-hdmicec-hal: Vendor-specific HAL implementation that the library wraps. This is the primary interface to hardware and is directly called throughout DriverImpl.
+  - virtual/vendor-hdmicec-hal: Vendor-specific HAL implementation called by the legacy RDK-V backend.
+  - HDMI CEC AIDL interface headers and Binder support: Used to discover and communicate with the AIDL HAL service.
   - glib-2.0 (>= 0.10.28): Build-time dependency checked via pkg-config (no direct GLib API usage in this library today).
   - telemetry: Used for error event logging via t2_event_s() calls in Bus exception handling.
   - safec-common-wrapper or safec: Provides secure string operations when DISTRO_FEATURES includes 'safec', with SAFEC_DUMMY_API defined otherwise.
 
-- **Device Services / HAL**: Requires vendor implementation of HDMI CEC HAL as defined in rdk-halif-hdmi_cec. The HAL must implement HdmiCecOpen, HdmiCecClose, HdmiCecTx, HdmiCecTxAsync, HdmiCecSetRxCallback, HdmiCecSetTxCallback, HdmiCecAddLogicalAddress, HdmiCecRemoveLogicalAddress, HdmiCecGetLogicalAddress, and HdmiCecGetPhysicalAddress functions.
+- **Device Services / HAL**: The AIDL backend uses the `IHdmiCec` service and Device Settings for physical address lookup. The legacy backend uses the vendor HDMI CEC HAL defined in rdk-halif-hdmi_cec, which implements HdmiCecOpen, HdmiCecClose, HdmiCecTx, HdmiCecTxAsync, HdmiCecSetRxCallback, HdmiCecSetTxCallback, HdmiCecAddLogicalAddress, HdmiCecRemoveLogicalAddress, HdmiCecGetLogicalAddress, and HdmiCecGetPhysicalAddress functions.
 
 - **IARM Bus**: The library itself does not use IARM directly. Applications consuming this library may use IARM for system-wide event distribution.
 
-- **Systemd Services**: Library is linked into consuming processes. No dedicated systemd service.
+- **Systemd Services**: Library is linked into consuming processes. No dedicated systemd service. To select the AIDL backend, `servicemanager.service` must be active and `IHdmiCec` registered before DriverImpl is constructed.
 
 - **Configuration Files**: Runtime logging level can be configured via /tmp/cec_log_enabled file containing one of: FATAL, ERROR, WARN, EXP, NOTICE, INFO, DEBUG, or TRACE.
 
@@ -179,7 +182,7 @@ The HDMI CEC component implements a multi-threaded architecture with explicit se
 
 #### Initialization to Active State
 
-Initialization typically begins when an application obtains the singleton via `LibCCEC::getInstance()` and then calls `LibCCEC::init()`. The first call to `Bus::getInstance()` (performed inside `LibCCEC::init()`) constructs the Bus and starts the reader/writer threads. `LibCCEC::init()` also opens the driver and starts the Bus; consuming applications normally do not need to call `Bus::start()` directly.
+Initialization typically begins when an application obtains the singleton via `LibCCEC::getInstance()` and then calls `LibCCEC::init()`. The first call to `Bus::getInstance()` (performed inside `LibCCEC::init()`) constructs the Bus and starts the reader/writer threads. `LibCCEC::init()` also opens the driver and starts the Bus; consuming applications normally do not need to call `Bus::start()` directly. The diagram shows the legacy RDK-V C HAL path.
 
 ```mermaid
 sequenceDiagram
@@ -262,6 +265,8 @@ During active operation, the component maintains stable state with continuous fr
 
 #### Initialization Call Flow
 
+The diagram shows the legacy RDK-V C HAL path. On the AIDL path, the library opens a controller with an event listener and performs address lookups through the AIDL service and Device Settings.
+
 ```mermaid
 sequenceDiagram
     participant App as Application
@@ -310,6 +315,8 @@ sequenceDiagram
 ```
 
 #### Message Transmission Call Flow
+
+The diagram shows the legacy RDK-V C HAL calls. On the AIDL path, the driver uses the controller's `sendMessage()` for regular frames and handles synchronous one-byte polls as described under Major HAL APIs Integration.
 
 ```mermaid
 sequenceDiagram
@@ -371,6 +378,7 @@ sequenceDiagram
 
     Note over HAL: Frame received on CEC bus
 
+    Note over HAL,Driver: Legacy callback or AIDL event listener
     HAL->>Driver: DriverReceiveCallback(handle, data, buf, len)
     Driver->>Driver: Create new CECFrame
     Driver->>Driver: Append bytes to frame
@@ -418,7 +426,7 @@ The HDMI CEC library is structured into functional modules that separate concern
 | `Connection`   | Application interface for CEC bus access. Represents a logical tap into the bus with a specific source address. Manages FrameListener registration and filtering. | `Connection.cpp`, `Connection.hpp` |
 | `LibCCEC`      | Library singleton managing initialization state and providing logical address allocation interface. Entry point for library setup. | `LibCCEC.cpp`, `LibCCEC.hpp` |
 | `Bus`          | Central message routing hub. Manages reader and writer threads. Dispatches incoming frames to all registered listeners and queues outgoing frames for transmission. | `Bus.cpp`, `Bus.hpp` |
-| `Driver`       | Abstract interface defining CEC driver operations. DriverImpl provides concrete implementation wrapping HAL function calls. Manages HAL handle and callback registration. | `Driver.cpp`, `Driver.hpp`, `DriverImpl.cpp`, `DriverImpl.hpp` |
+| `Driver`       | Abstract interface defining CEC driver operations. DriverImpl provides concrete implementation delegating to the selected HAL backend. Manages HAL handle and callback registration. | `Driver.cpp`, `Driver.hpp`, `DriverImpl.cpp`, `DriverImpl.hpp` |
 | `CECFrame`     | Represents a raw CEC frame as a byte sequence. Provides methods for appending bytes, extracting buffer, and frame manipulation. | `CECFrame.cpp`, `CECFrame.hpp` |
 | `MessageEncoder` | Converts strongly-typed CEC message objects into raw CECFrame byte sequences with proper header, opcode, and operand encoding. | `MessageEncoder.hpp` |
 | `MessageDecoder` | Parses incoming CECFrame byte sequences into strongly-typed message objects. Receives external data from the CEC bus via HAL callbacks and decodes it into application-level messages. | `MessageDecoder.cpp`, `MessageDecoder.hpp` |
@@ -437,7 +445,7 @@ The HDMI CEC library is structured into functional modules that separate concern
 
 ## Component Interactions
 
-The HDMI CEC library interacts primarily with the vendor HAL layer and is consumed by Thunder plugins or other middleware components. The library itself does not directly participate in inter-process communication.
+The HDMI CEC library interacts primarily with the vendor HAL layer and is consumed by Thunder plugins or other middleware components. The AIDL backend communicates with the HDMI CEC service over Binder.
 
 ### Interaction Matrix
 
@@ -446,7 +454,9 @@ The HDMI CEC library interacts primarily with the vendor HAL layer and is consum
 | **RDK-E Plugins**         |                                            |                                                  |
 | Thunder HdmiCec Plugin    | Exposes CEC functionality via JSON-RPC APIs to applications | Connection::send(), Connection::sendAsync(), FrameListener::notify() |
 | **Device Services / HAL** |                                            |                                                  |
-| HDMI CEC HAL              | Hardware abstraction for CEC transmission, reception, and address management | HdmiCecOpen(), HdmiCecClose(), HdmiCecTx(), HdmiCecTxAsync(), HdmiCecSetRxCallback(), HdmiCecSetTxCallback(), HdmiCecAddLogicalAddress(), HdmiCecRemoveLogicalAddress(), HdmiCecGetLogicalAddress(), HdmiCecGetPhysicalAddress() |
+| Legacy RDK-V C HAL              | Hardware abstraction for CEC transmission, reception, and address management | HdmiCecOpen(), HdmiCecClose(), HdmiCecTx(), HdmiCecTxAsync(), HdmiCecSetRxCallback(), HdmiCecSetTxCallback(), HdmiCecAddLogicalAddress(), HdmiCecRemoveLogicalAddress(), HdmiCecGetLogicalAddress(), HdmiCecGetPhysicalAddress() |
+| AIDL HDMI CEC HAL         | CEC transmission, reception, and logical address management over Binder | `IHdmiCec`, `IHdmiCecController`, `IHdmiCecEventListener` |
+| Device Settings           | Physical address lookup on the AIDL path | `dsGetDisplay()`, `dsGetEDID()` |
 | Telemetry                 | Logging of error events and diagnostics | t2_event_s() for exception telemetry markers |
 | **External Systems**      |                                            |                                                  |
 | Connected CEC Devices     | Bi-directional CEC protocol messaging over HDMI physical layer | CEC protocol messages per HDMI Specification 1.4b |
@@ -462,7 +472,7 @@ The library itself does not publish events. Applications using this library publ
 
 ### IPC Flow Patterns
 
-The library provides direct function call APIs and does not implement IPC itself. Applications using the library may implement IPC:
+The library provides direct function call APIs to its consumers. The following diagrams show application-level JSON-RPC flows using the legacy RDK-V C HAL.
 
 **Primary Request / Response Flow:**
 
@@ -509,20 +519,26 @@ sequenceDiagram
 
 ### Major HAL APIs Integration
 
-The library integrates with all HDMI CEC HAL functions defined in rdk-halif-hdmi_cec.
+The legacy RDK-V backend integrates with all HDMI CEC HAL functions defined in rdk-halif-hdmi_cec.
 
 | HAL / DS API        | Purpose               | Implementation File |
 | ------------------- | --------------------- | ------------------- |
-| `HdmiCecOpen()` | Initializes the HAL and returns a handle. For source devices, performs logical address discovery. | `DriverImpl.cpp` in open() method |
-| `HdmiCecClose()` | Closes the HAL instance and releases resources associated with the handle. | `DriverImpl.cpp` in close() method |
-| `HdmiCecTx()` | Synchronously transmits a CEC message and waits for acknowledgment. Returns transmission result. | `DriverImpl.cpp` in write() method |
-| `HdmiCecTxAsync()` | Asynchronously transmits a CEC message without blocking. Result delivered via callback. | `DriverImpl.cpp` in writeAsync() method |
-| `HdmiCecSetRxCallback()` | Registers DriverReceiveCallback to receive incoming CEC messages from hardware. | `DriverImpl.cpp` in open() method |
-| `HdmiCecSetTxCallback()` | Registers DriverTransmitCallback to receive asynchronous transmission status. | `DriverImpl.cpp` in open() method |
-| `HdmiCecAddLogicalAddress()` | Adds a logical address for sink devices. Only applicable to sink devices. | `DriverImpl.cpp` in addLogicalAddress() |
-| `HdmiCecRemoveLogicalAddress()` | Removes a previously added logical address for sink devices. | `DriverImpl.cpp` in removeLogicalAddress() |
-| `HdmiCecGetLogicalAddress()` | Queries the current logical address assigned to the device. | `DriverImpl.cpp` in getLogicalAddress() |
-| `HdmiCecGetPhysicalAddress()` | Retrieves the physical address based on HDMI connection topology. | `DriverImpl.cpp` in getPhysicalAddress() |
+| `HdmiCecOpen()` | Initializes the HAL and returns a handle. For source devices, performs logical address discovery. | `factoryImpl/HDMICecRdkVHAL.cpp` in open() method |
+| `HdmiCecClose()` | Closes the HAL instance and releases resources associated with the handle. | `factoryImpl/HDMICecRdkVHAL.cpp` in close() method |
+| `HdmiCecTx()` | Synchronously transmits a CEC message and waits for acknowledgment. Returns transmission result. | `factoryImpl/HDMICecRdkVHAL.cpp` in write() method |
+| `HdmiCecTxAsync()` | Asynchronously transmits a CEC message without blocking. Result delivered via callback. | `factoryImpl/HDMICecRdkVHAL.cpp` in writeAsync() method |
+| `HdmiCecSetRxCallback()` | Registers DriverReceiveCallback to receive incoming CEC messages from hardware. | `factoryImpl/HDMICecRdkVHAL.cpp` in open() method |
+| `HdmiCecSetTxCallback()` | Registers DriverTransmitCallback to receive asynchronous transmission status. | `factoryImpl/HDMICecRdkVHAL.cpp` in open() method |
+| `HdmiCecAddLogicalAddress()` | Adds a logical address for sink devices. Only applicable to sink devices. | `factoryImpl/HDMICecRdkVHAL.cpp` in addLogicalAddress() |
+| `HdmiCecRemoveLogicalAddress()` | Removes a previously added logical address for sink devices. | `factoryImpl/HDMICecRdkVHAL.cpp` in removeLogicalAddress() |
+| `HdmiCecGetLogicalAddress()` | Queries the current logical address assigned to the device. | `factoryImpl/HDMICecRdkVHAL.cpp` in getLogicalAddress() |
+| `HdmiCecGetPhysicalAddress()` | Retrieves the physical address based on HDMI connection topology. | `factoryImpl/HDMICecRdkVHAL.cpp` in getPhysicalAddress() |
+
+The AIDL backend (`factoryImpl/HDMICecAidlHAL.cpp`) opens an `IHdmiCecController` with an event listener that forwards receive and transmit notifications to the driver callbacks.
+
+- **Logical address**: Returns the first address reported by the AIDL service. If the query fails or returns no addresses, the backend tries candidates for the requested device type when a controller is open.
+- **Physical address**: Reads EDID for HDMI display port 0 through Device Settings. The returned address remains zero if the display or EDID lookup fails.
+- **Synchronous transmission**: Sends regular frames of 2–16 bytes through `sendMessage()`. For a one-byte directed poll, it emulates an ACK from a previously seen logical address or a successful `GiveDevicePowerStatus` probe. If neither indicates presence, it throws `CECNoAckException`.
 
 ### Key Implementation Logic
 
@@ -574,11 +590,11 @@ No persistent configuration parameters. Runtime behavior controlled through:
 Log level can be changed at runtime by writing to /tmp/cec_log_enabled file. The check_cec_log_status() function reads this file but there is no active file monitoring - level changes take effect based on when the check function is called.
 
 Address changes require API calls:
-- For sink devices: Call HdmiCecRemoveLogicalAddress() then HdmiCecAddLogicalAddress() through Driver interface
-- For source devices: Close and reopen the driver to trigger new address discovery
+- For sink devices: Call removeLogicalAddress() then addLogicalAddress() through the Driver interface
+- For source devices: Close and reopen the driver to trigger new address discovery on the legacy backend. On the AIDL backend, getLogicalAddress() queries the service and can try to allocate an address if none is reported.
 
 ### Configuration Persistence
 
-Configuration changes are not persisted across reboots. Logical and physical addresses are rediscovered during each initialization. Log level configuration via /tmp/cec_log_enabled persists only as long as the tmpfs filesystem retains the file.
+Configuration changes are not persisted across reboots. Logical and physical addresses are obtained at runtime. Log level configuration via /tmp/cec_log_enabled persists only as long as the tmpfs filesystem retains the file.
 
 ---
