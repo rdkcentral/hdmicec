@@ -481,48 +481,42 @@ bool HDMICecAidlHAL::emulateAckForPollFrames(const unsigned char *buf, int len)
 {
     if (len <= 1) {
         /*
-         * Poll frame (header only): emulate ACK based on seen-LA cache
-         * and 2-byte probe. This keeps HdmiCecSource ping-based discovery
-         * working on AIDL backend.
+         * Poll frame (header only): probe every destination so discovery and
+         * removal work on AIDL backends that reject 1-byte sendMessage payloads.
          */
         const uint8_t destination = (buf != NULL) ? (buf[0] & 0x0F) : 0xFF;
 
         if (destination <= 0x0E) {
-            /* Check seen-LA cache first */
-            {
-                AutoLock lock_(mAidlMutex);
-                if (mSeenLogicalAddresses.count(destination) > 0) {
-                    CCEC_LOG(LOG_DEBUG,
-                        "HDMICecAidlHAL::emulateAckForPollFrames destination=0x%X present in seen-LA set. Emulating ack.\r\n",
-                        destination);
-                    return true;
-                }
-            }
+            AutoLock lock_(mAidlMutex);
+            const bool wasSeen = (mSeenLogicalAddresses.count(destination) > 0);
+            std::vector<uint8_t> probe;
+            probe.reserve(2);
+            probe.push_back(buf ? buf[0] : 0);
+            probe.push_back(0xFF); // Abort
 
-            /* Probe with a 2-byte directed frame (GiveDevicePowerStatus) */
-            {
-                AutoLock lock_(mAidlMutex);
-                std::vector<uint8_t> probe;
-                probe.reserve(2);
-                probe.push_back(buf ? buf[0] : 0);
-                probe.push_back(0x8F); // GiveDevicePowerStatus
-
-                SendMessageStatus probeStatus = SendMessageStatus::BUSY;
-                android::binder::Status aidlStatus = mAidlController->sendMessage(probe, &probeStatus);
-                if (aidlStatus.isOk() && probeStatus == SendMessageStatus::ACK_STATE_0) {
-                    mSeenLogicalAddresses.insert(destination);
-                    CCEC_LOG(LOG_DEBUG,
-                        "HDMICecAidlHAL::emulateAckForPollFrames destination=0x%X ACKed by 2-byte probe. Emulating ack.\r\n",
-                        destination);
-                    return true;
-                }
-
+            SendMessageStatus probeStatus = SendMessageStatus::BUSY;
+            android::binder::Status aidlStatus = mAidlController->sendMessage(probe, &probeStatus);
+            if (aidlStatus.isOk() && probeStatus == SendMessageStatus::ACK_STATE_0) {
+                mSeenLogicalAddresses.insert(destination);
                 CCEC_LOG(LOG_DEBUG,
-                    "HDMICecAidlHAL::emulateAckForPollFrames destination=0x%X probe NACK/failed (aidlOk=%d status=%d).\r\n",
-                    destination,
-                    aidlStatus.isOk() ? 1 : 0,
-                    static_cast<int>(probeStatus));
+                    "HDMICecAidlHAL::emulateAckForPollFrames destination=0x%X ACKed by 2-byte probe. Emulating ack.\r\n",
+                    destination);
+                return true;
             }
+
+            if (wasSeen) {
+                if (aidlStatus.isOk() && probeStatus == SendMessageStatus::ACK_STATE_1) {
+                    mSeenLogicalAddresses.erase(destination);
+                } else {
+                    return true;
+                }
+            }
+
+            CCEC_LOG(LOG_DEBUG,
+                "HDMICecAidlHAL::emulateAckForPollFrames destination=0x%X probe NACK/failed (aidlOk=%d status=%d).\r\n",
+                destination,
+                aidlStatus.isOk() ? 1 : 0,
+                static_cast<int>(probeStatus));
         }
 
         CCEC_LOG(LOG_DEBUG,
