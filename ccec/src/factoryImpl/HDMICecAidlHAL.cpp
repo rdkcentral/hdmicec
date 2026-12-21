@@ -21,7 +21,6 @@
 
 #include <cstddef>
 #include <cstdlib>
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -29,8 +28,9 @@
 #include "ccec/Exception.hpp"
 #include "ccec/drivers/hdmi_cec_driver.h"
 
-//For parsing EDID information from the display and getting the physical address
-#include "dsDisplay.h"
+#include <interfaces/IDeviceSettings.h>
+#include <interfaces/IDeviceSettingsDisplay.h>
+#include <plugins/Types.h>
 
 using CCEC_OSAL::AutoLock;
 using android::sp;
@@ -38,6 +38,34 @@ using android::String16;
 using android::defaultServiceManager;
 using android::interface_cast;
 using namespace com::rdk::hal::hdmicec;
+
+namespace {
+
+using DeviceSettingsRoot = WPEFramework::Exchange::IDeviceSettings;
+using DeviceSettingsRpcClient = WPEFramework::RPC::SmartInterfaceType<DeviceSettingsRoot>;
+
+class DeviceSettingsClient {
+public:
+    ~DeviceSettingsClient()
+    {
+        mClient.Close(WPEFramework::Core::infinite);
+    }
+
+    uint32_t Open()
+    {
+        return mClient.Open(3000, DeviceSettingsRpcClient::Connector(), _T("org.rdk.DeviceSettings"));
+    }
+
+    DeviceSettingsRoot* Interface()
+    {
+        return mClient.Interface();
+    }
+
+private:
+    DeviceSettingsRpcClient mClient;
+};
+
+} // namespace
 
 /**
  * @brief HDMI CEC AIDL Event Listener — bridges binder callbacks to the
@@ -314,34 +342,66 @@ int HDMICecAidlHAL::getPhysicalAddress(int handle, unsigned int *physicalAddress
 
     *physicalAddress = 0;
 
-    intptr_t displayHandle = 0;
-    dsError_t eRet = dsGetDisplay(dsVIDEOPORT_TYPE_HDMI, 0, &displayHandle);
-    if (eRet != dsERR_NONE || displayHandle == 0) {
+    DeviceSettingsClient client;
+    const uint32_t openStatus = client.Open();
+    if (openStatus != WPEFramework::Core::ERROR_NONE) {
         CCEC_LOG(LOG_ERROR,
-            "HDMICecAidlHAL::getPhysicalAddress dsGetDisplay HDMI failed (ret=%d handle=%p)\r\n",
-            eRet,
-            (void*)displayHandle);
+            "HDMICecAidlHAL::getPhysicalAddress failed to connect to DeviceSettings (status=%u)\r\n",
+            openStatus);
         return 0;
     }
 
-    dsDisplayEDID_t edidData;
-    memset(&edidData, 0, sizeof(edidData));
-    eRet = dsGetEDID(displayHandle, &edidData);
-    if (eRet != dsERR_NONE) {
+    DeviceSettingsRoot* root = client.Interface();
+    if (root == nullptr) {
         CCEC_LOG(LOG_ERROR,
-            "HDMICecAidlHAL::getPhysicalAddress dsGetEDID failed for HDMI handle=%p ret=%d\r\n",
-            (void*)displayHandle,
-            eRet);
+            "HDMICecAidlHAL::getPhysicalAddress DeviceSettings interface unavailable\r\n");
+        return 0;
+    }
+
+    WPEFramework::Exchange::IDeviceSettingsDisplay* display =
+        root->QueryInterface<WPEFramework::Exchange::IDeviceSettingsDisplay>();
+    root->Release();
+    if (display == nullptr) {
+        CCEC_LOG(LOG_ERROR,
+            "HDMICecAidlHAL::getPhysicalAddress DeviceSettings display interface unavailable\r\n");
+        return 0;
+    }
+
+    int32_t displayHandle = 0;
+    WPEFramework::Core::hresult status = display->GetDisplay(
+        WPEFramework::Exchange::IDeviceSettingsDisplay::DS_DISPLAY_PORT_TYPE_HDMI,
+        0,
+        displayHandle);
+    if (status != WPEFramework::Core::ERROR_NONE) {
+        CCEC_LOG(LOG_ERROR,
+            "HDMICecAidlHAL::getPhysicalAddress GetDisplay HDMI failed (status=%u)\r\n",
+            status);
+        display->Release();
+        return 0;
+    }
+
+    WPEFramework::Exchange::IDeviceSettingsDisplay::DisplayEDID edidData = {};
+    WPEFramework::Exchange::IDeviceSettingsDisplay::IDSVideoPortResolutionIterator* supportedResolutions = nullptr;
+    status = display->GetDisplayEdid(displayHandle, edidData, supportedResolutions);
+    if (supportedResolutions != nullptr) {
+        supportedResolutions->Release();
+    }
+    display->Release();
+    if (status != WPEFramework::Core::ERROR_NONE) {
+        CCEC_LOG(LOG_ERROR,
+            "HDMICecAidlHAL::getPhysicalAddress GetDisplayEdid failed for HDMI handle=%d (status=%u)\r\n",
+            displayHandle,
+            status);
         return 0;
     }
 
     *physicalAddress =
-        ((unsigned int)edidData.physicalAddressA << 24) |
-        ((unsigned int)edidData.physicalAddressB << 16) |
-        ((unsigned int)edidData.physicalAddressC <<  8) |
-        ((unsigned int)edidData.physicalAddressD);
+        ((static_cast<unsigned int>(edidData.physicalAddressA) & 0x0F) << 12) |
+        ((static_cast<unsigned int>(edidData.physicalAddressB) & 0x0F) <<  8) |
+        ((static_cast<unsigned int>(edidData.physicalAddressC) & 0x0F) <<  4) |
+        (static_cast<unsigned int>(edidData.physicalAddressD) & 0x0F);
     CCEC_LOG(LOG_INFO,
-        "HDMICecAidlHAL::getPhysicalAddress EDID addr %X.%X.%X.%X => 0x%08X\r\n",
+        "HDMICecAidlHAL::getPhysicalAddress EDID addr %X.%X.%X.%X => 0x%04X\r\n",
         edidData.physicalAddressA, edidData.physicalAddressB,
         edidData.physicalAddressC, edidData.physicalAddressD,
         *physicalAddress);
